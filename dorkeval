@@ -4,7 +4,7 @@ set -eu
 umask 077
 
 provider=openai
-model=gpt-5.6-luna
+model=gpt-6-luna
 batch_size=40
 
 usage() {
@@ -21,7 +21,7 @@ Options:
 Input is JSONL, one object per line, with string fields:
   query, title, url, snippet
 
-If input.jsonl is omitted or is "-", input is read from standard input.
+If input.jsonl is omitted or is \"-\", input is read from standard input.
 Requires: osai, jq
 " >&2
 
@@ -83,6 +83,8 @@ case $0 in
     */*) script_path=$0 ;;
     *) script_path=$(command -v "$0") ;;
 esac
+
+# shellcheck disable=SC1007
 script_dir=$(CDPATH= cd "$(dirname "$script_path")" && pwd)
 if [ -z "$prompt_dir" ]; then
     prompt_dir=$script_dir/prompts
