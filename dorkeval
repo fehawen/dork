@@ -3,7 +3,6 @@
 set -eu
 umask 077
 
-provider=openai
 model=gpt-6-luna
 batch_size=40
 
@@ -183,8 +182,8 @@ if [ "$result_count" -eq 0 ]; then
     exit 2
 fi
 batch_total=$(( (result_count + batch_size - 1) / batch_size ))
-printf 'dorkeval: evaluating %s unique search results in %s batches of up to %s with %s (%s)\n' \
-    "$result_count" "$batch_total" "$batch_size" "$provider" "$model" >&2
+printf 'dorkeval: evaluating %s unique search results in %s batches of up to %s with %s\n' \
+    "$result_count" "$batch_total" "$batch_size" "$model" >&2
 
 process_batch() {
     batch_file=$1
@@ -198,7 +197,6 @@ process_batch() {
 
     if ! osai \
         -model "$model" \
-        -provider "$provider" \
         -system "@$eval_system" \
         -prompt "@$eval_prompt" \
         -input "$batch_file" </dev/null >"$batch_output"; then
@@ -322,7 +320,6 @@ printf 'dorkeval: generating report\n' >&2
 
 if ! osai \
     -model "$model" \
-    -provider "$provider" \
     -system "@$report_system" \
     -prompt "@$report_prompt" \
     -input "$findings" </dev/null >"$raw_report"; then
