@@ -1,4 +1,52 @@
 dork
 ----
 
-OK.
+dork collects search-engine results for a hostname. dorkeval triages supplied
+results into findings with evidence and renders a plain-text report locally.
+Treat findings as research leads for manual review.
+
+Requirements
+
+    dork: POSIX shell, jq, curl, a Serper API key in SERPER_API_KEY
+    dorkeval: POSIX shell, jq, and osai on PATH for nonempty input
+
+Usage
+
+    sh dork example.org
+
+dork prints the paths of its results and coverage files to stderr. Replace
+raw.jsonl and raw.coverage.jsonl below with the paths from that run.
+
+    scoperate -config scope.json < raw.jsonl > in-scope.jsonl &&
+        sh dorkeval -coverage raw.coverage.jsonl in-scope.jsonl
+
+Use Scoperate (optional) to apply your program's hostname rules before passing
+results to dorkeval. For programs with path or port restrictions, check those
+rules separately before triage. The coverage file describes the original
+collection, while the evaluated result count reflects the input to dorkeval.
+
+For a named input file, dorkeval automatically loads a sibling coverage file
+with the same basename and a .coverage.jsonl suffix in place of .jsonl.
+Use -coverage for renamed or filtered input, or when reading from stdin.
+Without a coverage file, the report marks collection coverage as unavailable.
+
+dork records the status and result count for each query as it runs. It exits
+nonzero if any query fails and leaves the available results and coverage on
+disk. The report distinguishes failures, unfinished collection, and completed
+queries that returned no results. Empty input produces a report without
+calling osai.
+
+By default, dorkeval puts findings.jsonl and report.txt in a fresh directory
+and prints their paths to stderr. Use -findings FILE and -report FILE to set
+explicit output paths. Choose new paths for each run. Input records require
+string fields query, title, url, and snippet, with a nonempty URL. Results
+sharing a URL retain their distinct excerpts and associated queries.
+
+Data handling
+
+dork sends search queries, including the hostname, and locale settings to
+Serper. Set SERPER_GL and SERPER_HL to override the defaults (se and en).
+dorkeval sends titles, URLs, snippets, and query provenance from the supplied
+results to the model through osai. Review and filter the input first if it
+contains material you cannot share with your configured model provider.
+Both commands create private output files.

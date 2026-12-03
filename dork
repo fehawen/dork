@@ -1,6 +1,8 @@
 #!/bin/sh
 
 set -eu
+umask 077
+export LC_ALL=C
 
 usage() {
     printf 'Usage: %s <domain>\n' "${0##*/}" >&2
@@ -9,29 +11,42 @@ usage() {
 
 [ "$#" -eq 1 ] || usage
 
-: "${SERPER_API_KEY:?Set SERPER_API_KEY in the environment}"
+for dependency in jq curl; do
+    command -v "$dependency" >/dev/null 2>&1 || {
+        printf 'Error: %s not found in PATH\n' "$dependency" >&2
+        exit 2
+    }
+done
 
 domain=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
+if [ "${#domain}" -gt 253 ] || ! printf '%s\n' "$domain" |
+    jq -Rse 'test("\\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\\n\\z")' >/dev/null
+then
+    printf 'Error: expected a bare hostname\n' >&2
+    exit 2
+fi
+
+: "${SERPER_API_KEY:?Set SERPER_API_KEY in the environment}"
 
 gl=${SERPER_GL:-se}
 hl=${SERPER_HL:-en}
 
-timestamp=$(date '+%Y%m%d%H%M')
+timestamp=$(date -u '+%Y%m%dT%H%M%SZ')
 output_file="$domain.$timestamp.${0##*/}.jsonl"
+coverage_file=${output_file%.jsonl}.coverage.jsonl
 
-if [ -e "$output_file" ]; then
-    printf 'Error: output file already exists: %s\n' \
-        "$output_file" >&2
-    exit 1
-fi
-
-if ! : >"$output_file"; then
+if ! (set -C; : >"$output_file"); then
     printf 'Error: cannot create output file: %s\n' \
         "$output_file" >&2
     exit 1
 fi
+if ! (set -C; : >"$coverage_file"); then
+    printf 'Error: cannot create coverage file: %s\n' "$coverage_file" >&2
+    exit 1
+fi
 
 printf 'JSONL output: %s\n' "$output_file" >&2
+printf 'Coverage output: %s\n' "$coverage_file" >&2
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' 0
@@ -39,6 +54,7 @@ trap 'exit 1' HUP INT TERM
 
 request_file=$tmpdir/request.json
 response_file=$tmpdir/response.json
+query_results=$tmpdir/results.jsonl
 
 failed=0
 count=0
@@ -83,13 +99,20 @@ search() {
         *)
             printf 'Error: Serper returned HTTP %s for query: %s\n' \
                 "$http_status" "$query" >&2
-            jq -r '.message // .error // empty' \
+            jq -r '(.message // .error // empty) | tostring |
+                gsub("[\u0000-\u001f\u007f-\u009f]"; " ")' \
                 "$response_file" >&2 || :
             return 1
             ;;
     esac
 
-    if ! jq -e '(.organic | type) == "array"' \
+    if ! jq -se '
+        length == 1 and (.[0].organic | type == "array" and all(.[];
+            type == "object" and (.link | type == "string" and test("\\S"))
+            and ((.title // "") | type == "string")
+            and ((.snippet // "") | type == "string")
+        ))
+    ' \
         "$response_file" >/dev/null
     then
         printf 'Error: unexpected Serper response for query: %s\n' \
@@ -104,34 +127,47 @@ search() {
             url: (.link // ""),
             snippet: (.snippet // "")
         }
-    ' "$response_file" >>"$output_file"
+    ' "$response_file" >"$query_results"
     then
         printf 'Error: failed to write JSONL results for query: %s\n' \
             "$query" >&2
         return 1
     fi
+    if ! cat "$query_results" >>"$output_file"; then
+        printf 'Error: failed to append results for query: %s\n' "$query" >&2
+        return 1
+    fi
 
     if ! jq -r '
+        def display: gsub("[\u0000-\u001f\u007f-\u009f]"; " ");
         if (.organic | length) == 0 then
             "  No organic results."
         else
             .organic[] |
-            "  \(.title // "(untitled)")\n" +
-            "  \(.link // "")\n" +
-            "  \(.snippet // "No snippet available.")\n"
+            "  \((.title // "(untitled)") | display)\n" +
+            "  \(.link | display)\n" +
+            "  \((.snippet // "No snippet available.") | display)\n"
         end
     ' "$response_file"
     then
         printf 'Error: failed to display results for query: %s\n' \
             "$query" >&2
-        return 1
     fi
 }
 
 run_search() {
-    if ! search "$1" "$2"; then
+    if search "$1" "$2"; then
+        status=ok
+        result_count=$(jq -s 'length' "$query_results")
+    else
+        status=failed
+        result_count=null
         failed=1
     fi
+    jq -nc --arg title "$1" --arg query "$2" --arg status "$status" \
+        --argjson result_count "$result_count" \
+        '{title: $title, query: $query, status: $status, result_count: $result_count}' \
+        >>"$coverage_file"
 
     # Be kind to the API.
     sleep 1
@@ -147,7 +183,7 @@ run_search \
 
 run_search \
     'Test and QA environments' \
-    "site:$domain (inurl:test OR inurl:qa OR inurl:uat OR inurl:sansbox)"
+    "site:$domain (inurl:test OR inurl:qa OR inurl:uat OR inurl:sandbox)"
 
 run_search \
     'Admin interfaces and dashboards' \
@@ -229,4 +265,6 @@ run_search \
     'Exposed backup files' \
     "site:$domain (filetype:bak OR filetype:old OR filetype:orig) (config OR database OR passwd)"
 
+jq -nc --argjson attempted "$count" '{status: "finished", attempted: $attempted}' \
+    >>"$coverage_file"
 exit "$failed"

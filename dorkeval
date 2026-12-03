@@ -12,34 +12,39 @@ Usage:
   dorkeval [options] [input.jsonl]
 
 Options:
-  -findings FILE     Findings JSONL output (default: findings.jsonl)
-  -report FILE       Human-readable report (default: report.txt)
-  -prompt-dir DIR    Directory containing the four prompt files
+  -findings FILE     Findings JSONL output
+  -report FILE       Human-readable report
+  -coverage FILE     Search coverage from dork (auto-detected for named input)
+  -prompt-dir DIR    Directory containing the two evaluation prompt files
   -help              Show this help
 
 Input is JSONL, one object per line, with string fields:
   query, title, url, snippet
 
 If input.jsonl is omitted or is \"-\", input is read from standard input.
-Requires: osai, jq
+Unspecified outputs are written to a new dorkeval run directory.
+Output files must not already exist. Requires jq and, for nonempty input, osai.
 " >&2
 
 exit "${1:-2}"
 }
 
-findings=findings.jsonl
-report=report.txt
+findings=
+report=
+coverage=
 prompt_dir=
 
 while [ "$#" -gt 0 ]; do
     case $1 in
-        -findings|-report|-prompt-dir)
+        -findings|-report|-coverage|-prompt-dir)
             option=$1
             [ "$#" -ge 2 ] || usage
             value=$2
+            [ -n "$value" ] || usage
             case $option in
                 -findings) findings=$value ;;
                 -report) report=$value ;;
+                -coverage) coverage=$value ;;
                 -prompt-dir) prompt_dir=$value ;;
             esac
             shift 2
@@ -64,15 +69,37 @@ done
 [ "$#" -le 1 ] || usage
 input=${1:--}
 
-if [ "$findings" = "$report" ]; then
+output_path() {
+    parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P) || return 1
+    printf '%s/%s\n' "${parent%/}" "${1##*/}"
+}
+
+if [ -n "$findings" ]; then
+    findings=$(output_path "$findings")
+fi
+if [ -n "$report" ]; then
+    report=$(output_path "$report")
+fi
+
+if [ -n "$findings" ] && [ "$findings" = "$report" ]; then
     printf 'dorkeval: findings and report paths must be different\n' >&2
     exit 2
 fi
 
-command -v osai >/dev/null 2>&1 || {
-    printf 'dorkeval: osai not found in PATH\n' >&2
-    exit 2
-}
+for output in "$findings" "$report"; do
+    if [ -e "$output" ] || [ -L "$output" ]; then
+        printf 'dorkeval: output already exists: %s\n' "$output" >&2
+        exit 1
+    fi
+done
+
+if [ -z "$coverage" ] && [ "$input" != "-" ]; then
+    candidate=${input%.jsonl}.coverage.jsonl
+    if [ -f "$candidate" ]; then
+        coverage=$candidate
+    fi
+fi
+
 command -v jq >/dev/null 2>&1 || {
     printf 'dorkeval: jq not found in PATH\n' >&2
     exit 2
@@ -91,21 +118,18 @@ fi
 
 eval_system=$prompt_dir/evaluate.system.txt
 eval_prompt=$prompt_dir/evaluate.prompt.txt
-report_system=$prompt_dir/report.system.txt
-report_prompt=$prompt_dir/report.prompt.txt
-
-for prompt_file in "$eval_system" "$eval_prompt" "$report_system" "$report_prompt"; do
-    if [ ! -r "$prompt_file" ]; then
-        printf 'dorkeval: cannot read prompt file: %s\n' "$prompt_file" >&2
-        exit 2
-    fi
-done
-
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dorkeval.XXXXXXXX") || {
     printf 'dorkeval: cannot create temporary directory\n' >&2
     exit 1
 }
-trap 'rm -rf "$tmpdir"' 0
+findings_tmp=
+report_tmp=
+cleanup() {
+    rm -rf "$tmpdir"
+    [ -z "$findings_tmp" ] || rm -f "$findings_tmp"
+    [ -z "$report_tmp" ] || rm -f "$report_tmp"
+}
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 input_copy=$tmpdir/input.jsonl
@@ -121,66 +145,56 @@ if [ "$input" = "-" ]; then
         exit 1
     fi
 else
-    if ! cat "$input" >"$input_copy"; then
+    if ! cat <"$input" >"$input_copy"; then
         printf 'dorkeval: cannot read input file: %s\n' "$input" >&2
         exit 1
     fi
 fi
 
-if [ ! -s "$input_copy" ]; then
-    printf 'dorkeval: input is empty\n' >&2
-    exit 2
-fi
-
-line_number=0
-while IFS= read -r line || [ -n "$line" ]; do
-    line_number=$((line_number + 1))
-    if ! printf '%s\n' "$line" | jq -e '
-        type == "object" and
-        (.query | type == "string") and
-        (.title | type == "string") and
-        (.url | type == "string") and
-        (.snippet | type == "string")
-    ' >/dev/null 2>&1; then
-        printf 'dorkeval: invalid JSONL record or missing string field at line %s\n' \
-            "$line_number" >&2
-        exit 2
-    fi
-done <"$input_copy"
-
-# Deduplicate the entire input before chunking so IDs remain globally stable.
-if ! jq -s -c '
-    if length == 0 then
-        error("input contains no records")
-    else
-        map({query, title, url, snippet})
-        | group_by(.url)
-        | map({
-            url: .[0].url,
+if ! jq -Rsc '
+    split("\n") | if last == "" then .[:-1] else . end
+    | to_entries
+    | map(
+        "invalid JSONL record at line \(.key + 1)" as $message
+        | (try (.value | fromjson) catch error($message))
+        | if type == "object" and (.query | type == "string")
+            and (.title | type == "string") and (.snippet | type == "string")
+            and (.url | type == "string" and test("\\S"))
+          then {query, title, url, snippet}
+          else error($message)
+          end
+    )
+    | group_by(.url)
+    | to_entries[]
+    | .key as $index | .value as $records
+    | $records[0] | {
+        id: "r\($index + 1)",
+        url, title, snippet,
+        queries: ($records | map(.query) | unique),
+        excerpts: ($records | group_by([.title, .snippet]) | map({
             title: .[0].title,
             snippet: .[0].snippet,
             queries: (map(.query) | unique)
-        })
-        | to_entries
-        | map({
-            id: ("r" + ((.key + 1) | tostring)),
-            url: .value.url,
-            title: .value.title,
-            snippet: .value.snippet,
-            queries: .value.queries
-        })
-        | .[]
-    end
+        }))
+    }
 ' "$input_copy" >"$normalized"; then
-    printf 'dorkeval: failed to normalize input\n' >&2
     exit 2
 fi
 
 result_count=$(jq -s 'length' "$normalized")
-if [ "$result_count" -eq 0 ]; then
-    printf 'dorkeval: input contains no results\n' >&2
-    exit 2
+if [ "$result_count" -gt 0 ]; then
+    command -v osai >/dev/null 2>&1 || {
+        printf 'dorkeval: osai not found in PATH\n' >&2
+        exit 2
+    }
+    for prompt_file in "$eval_system" "$eval_prompt"; do
+        if [ ! -r "$prompt_file" ]; then
+            printf 'dorkeval: cannot read prompt file: %s\n' "$prompt_file" >&2
+            exit 2
+        fi
+    done
 fi
+
 batch_total=$(( (result_count + batch_size - 1) / batch_size ))
 printf 'dorkeval: evaluating %s unique search results in %s batches of up to %s with %s\n' \
     "$result_count" "$batch_total" "$batch_size" "$model" >&2
@@ -205,43 +219,30 @@ process_batch() {
         exit 1
     fi
 
-    line_number=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        line_number=$((line_number + 1))
-        if ! printf '%s\n' "$line" | jq -e '
-            type == "object" and
-            (.category == "exposure" or .category == "staging_environment" or
-             .category == "api_surface" or .category == "cloud_storage" or
-             .category == "sensitive_document" or .category == "source_code_reference" or
-             .category == "legacy_resource" or .category == "other") and
-            (.priority == "high" or .priority == "medium" or .priority == "low") and
-            (.confidence == "high" or .confidence == "medium" or .confidence == "low") and
-            (.title | type == "string" and length > 0) and
-            (.result_ids | type == "array" and length > 0 and all(.[]; type == "string")) and
-            (.assessment | type == "string" and length > 0) and
-            (.reasoning | type == "string" and length > 0) and
-            (.next_step | type == "string" and length > 0)
-        ' >/dev/null 2>&1; then
-            printf 'dorkeval: invalid finding in batch %s, output line %s\n' \
-                "$batch_number" "$line_number" >&2
-            exit 1
-        fi
-    done <"$batch_output"
-
-    if ! jq -n -e \
-        --slurpfile model_findings "$batch_output" \
-        --slurpfile batch_results "$batch_file" '
+    if ! jq -Rsc --slurpfile batch_results "$batch_file" '
         ($batch_results | map(.id)) as $known_ids
-        | all($model_findings[];
-            all(.result_ids[]; . as $id | $known_ids | index($id) != null)
-        )
-    ' >/dev/null; then
-        printf 'dorkeval: model referenced an ID outside batch %s\n' "$batch_number" >&2
+        | split("\n") | if last == "" then .[:-1] else . end
+        | to_entries[]
+        | "invalid finding at output line \(.key + 1)" as $message
+        | (try (.value | fromjson) catch error($message))
+        | if type == "object"
+            and keys == ["assessment", "category", "confidence", "next_step",
+                         "priority", "reasoning", "result_ids", "title"]
+            and (.category | IN("exposure", "staging_environment", "api_surface",
+                                "cloud_storage", "sensitive_document",
+                                "source_code_reference", "legacy_resource", "other"))
+            and (.priority | IN("high", "medium", "low"))
+            and (.confidence | IN("high", "medium", "low"))
+            and ([.title, .assessment, .reasoning, .next_step]
+                 | all(.[]; type == "string" and test("\\S")))
+            and (.result_ids | type == "array" and length > 0
+                 and all(.[]; . as $id | $known_ids | index($id) != null))
+          then .result_ids |= unique
+          else error($message)
+          end
+    ' "$batch_output" >>"$raw_findings"; then
+        printf 'dorkeval: validation failed in batch %s\n' "$batch_number" >&2
         exit 1
-    fi
-
-    if [ -s "$batch_output" ]; then
-        cat "$batch_output" >>"$raw_findings"
     fi
 }
 
@@ -265,12 +266,11 @@ if [ "$batch_results" -gt 0 ]; then
     process_batch "$batch_file" "$batch_number" "$batch_results"
 fi
 
-# Attach original evidence to every finding and verify all IDs globally.
+# Attach original evidence to every finding. IDs were checked against each batch.
 if ! jq -n -c \
     --slurpfile model_findings "$raw_findings" \
     --slurpfile source_results "$normalized" '
-    ($source_results | map(.id)) as $known_ids
-    | $model_findings[] as $finding
+    $model_findings[] as $finding
     | $finding + {
         evidence: [
             $source_results[] as $result
@@ -280,7 +280,8 @@ if ! jq -n -c \
                 url: $result.url,
                 title: $result.title,
                 snippet: $result.snippet,
-                queries: $result.queries
+                queries: $result.queries,
+                excerpts: $result.excerpts
             }
         ]
     }
@@ -289,61 +290,70 @@ if ! jq -n -c \
     exit 1
 fi
 
-if ! jq -n -e \
-    --slurpfile model_findings "$raw_findings" \
-    --slurpfile source_results "$normalized" '
-    ($source_results | map(.id)) as $known_ids
-    | all($model_findings[];
-        all(.result_ids[]; . as $id | $known_ids | index($id) != null)
-    )
-' >/dev/null; then
-    printf 'dorkeval: model referenced an unknown result ID\n' >&2
+if [ -n "$coverage" ]; then
+    if ! coverage_summary=$(jq -rs '
+        (last // {}) as $end
+        | (if $end.status == "finished" then .[:-1] else . end) as $queries
+        | if all($queries[];
+            (.status == "failed" and .result_count == null)
+            or (.status == "ok" and (.result_count | type == "number" and . >= 0)))
+          then
+            ($queries | map(select(.status == "ok")) | length) as $ok
+            | ($queries | length) as $total
+            | ($queries | map(.result_count // 0) | add // 0) as $hits
+            | "Search coverage: \($ok) succeeded, \($total - $ok) failed."
+              + " Successful queries returned \($hits) raw results."
+              + (if $end.status == "finished" and $end.attempted == $total
+                 then "" else " Collection did not finish." end)
+          else error("invalid coverage status")
+          end
+    ' <"$coverage"); then
+        printf 'dorkeval: cannot read coverage file: %s\n' "$coverage" >&2
+        exit 2
+    fi
+else
+    coverage_summary='Search coverage: unavailable.'
+fi
+
+if ! jq -rs --arg coverage "$coverage_summary" --argjson results "$result_count" '
+    def display: gsub("[\u0000-\u001f\u007f-\u009f]"; " ");
+    def rank: if . == "high" then 0 elif . == "medium" then 1 else 2 end;
+    "Search-result triage",
+    $coverage,
+    "Unique results evaluated: \($results)",
+    "Findings: \(length)",
+    "Evidence comes from search results. Vulnerabilities were not actively verified.",
+    (if length == 0 then "No actionable leads in the supplied results."
+     else sort_by([(.priority | rank), (.confidence | rank), .title])[] |
+        "",
+        (.title | display),
+        "  Priority: \(.priority), confidence: \(.confidence)",
+        "  Assessment: \(.assessment | display)",
+        "  Reasoning: \(.reasoning | display)",
+        "  Next step: \(.next_step | display)",
+        (.evidence[] |
+            "  Evidence \(.result_id): \(.url | display)",
+            (.excerpts[] |
+                "    Title: \(.title | display)",
+                "    Snippet: \(.snippet | display)",
+                "    Queries: \(.queries | map(display) | join(" | "))"))
+     end)
+' "$validated_findings" >"$raw_report"; then
+    printf 'dorkeval: failed to render report\n' >&2
     exit 1
 fi
 
-findings_tmp=${findings}.tmp.$$
-if ! cat "$validated_findings" >"$findings_tmp"; then
-    rm -f "$findings_tmp"
-    printf 'dorkeval: cannot write findings file: %s\n' "$findings" >&2
-    exit 1
+if [ -z "$findings" ] || [ -z "$report" ]; then
+    run_dir=$(mktemp -d ./dorkeval.XXXXXXXX)
+    findings=${findings:-$run_dir/findings.jsonl}
+    report=${report:-$run_dir/report.txt}
 fi
 
-if ! mv "$findings_tmp" "$findings"; then
-    rm -f "$findings_tmp"
-    printf 'dorkeval: cannot install findings file: %s\n' "$findings" >&2
-    exit 1
-fi
-
-finding_count=$(jq -s 'length' "$findings")
-printf 'dorkeval: saved %s findings to %s\n' "$finding_count" "$findings" >&2
-printf 'dorkeval: generating report\n' >&2
-
-if ! osai \
-    -model "$model" \
-    -system "@$report_system" \
-    -prompt "@$report_prompt" \
-    -input "$findings" </dev/null >"$raw_report"; then
-    printf 'dorkeval: report request failed; findings are preserved in %s\n' \
-        "$findings" >&2
-    exit 1
-fi
-
-if [ ! -s "$raw_report" ]; then
-    printf 'dorkeval: report model returned empty output; findings are preserved in %s\n' \
-        "$findings" >&2
-    exit 1
-fi
-
-report_tmp=${report}.tmp.$$
-if ! cat "$raw_report" >"$report_tmp"; then
-    rm -f "$report_tmp"
-    printf 'dorkeval: cannot write report file: %s\n' "$report" >&2
-    exit 1
-fi
-if ! mv "$report_tmp" "$report"; then
-    rm -f "$report_tmp"
-    printf 'dorkeval: cannot install report file: %s\n' "$report" >&2
-    exit 1
-fi
-
+findings_tmp=$(mktemp "${findings}.XXXXXXXX")
+report_tmp=$(mktemp "${report}.XXXXXXXX")
+cat "$validated_findings" >"$findings_tmp"
+cat "$raw_report" >"$report_tmp"
+ln "$findings_tmp" "$findings"
+ln "$report_tmp" "$report"
+printf 'dorkeval: saved findings to %s\n' "$findings" >&2
 printf 'dorkeval: saved report to %s\n' "$report" >&2
